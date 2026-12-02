@@ -676,7 +676,7 @@
       # routable IP — the P2P handshake publishes it, and the
       # in-container default (localhost) would be unreachable to every
       # peer.
-      run_command: "python -m mooncake.mooncake_store_service"
+      run_command: "python3 -m mooncake.mooncake_store_service"
       env:
         MOONCAKE_MASTER: "{{component.master.address}}"
         MOONCAKE_TE_META_DATA_SERVER: P2PHANDSHAKE
