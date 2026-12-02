@@ -780,6 +780,17 @@
       default: 2
       min: 1
       step: 1
+  # The store's client HTTP server exposes Prometheus series; object-level
+  # pool stats (keys, bytes stored) live only in the master's admin log,
+  # so the declaration covers what is actually scrapeable: the pool's
+  # resident memory footprint and the store's RPC traffic.
+  default_metrics:
+    path: /metrics
+    mappings:
+      l1_usage_bytes:
+        gauge: mooncake_process_rss_bytes
+      lookup_tokens_per_second:
+        rate: mooncake_client_rpc_count
   # Completion hints for the attach component's (master's) parameters
   # editor. --port is platform-rendered, so it is not offered.
   common_parameters:
