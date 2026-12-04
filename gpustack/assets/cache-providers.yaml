@@ -595,12 +595,12 @@
           /tmp/gpustack-lmcache-sgl.yaml: |
             mp_host: "{{host}}"
             mp_port: {{port}}
-# A provider this installation does not carry. The card holds its place in
-# the catalog and reads like any other — what the provider is, what it
-# attaches to, where to read about it — with nothing behind it to launch:
-# the API refuses a service naming it. An extension that ships the
-# provider registers its own catalog asset, whose declaration replaces
-# this entry outright.
+# A distributed pool rather than a per-node server: one master
+# coordinates placement and eviction across the cluster, a store on
+# every worker contributes its DRAM (and optionally SSD) to the pool,
+# and engines attach the master from anywhere — the Transfer Engine
+# moves data node-to-node, so unlike LMCache's MP server there is no
+# node-local attach constraint.
 - name: Mooncake
   display_name: Mooncake
   source: built_in
@@ -619,16 +619,242 @@
     - label: { default: Documentation, zh-CN: 文档 }
       url: "https://kvcache-ai.github.io/Mooncake/"
     - { label: GitHub, url: "https://github.com/kvcache-ai/Mooncake" }
-  # The accelerators the card claims. A declaration that launches
-  # something states them through the images it publishes per
-  # accelerator; this one has no images, so it names what its engine
-  # integrations are scoped to — the same claim, and the same card.
+  # Engines dial the master over the network and reach the pool's stores
+  # through the Transfer Engine, so an engine on any worker attaches
+  # equally.
+  attach_locality: cluster
+  # A service may pin a user-supplied image ("custom" version); it runs
+  # with the default version's launch templates, so the image must carry
+  # mooncake_master and the mooncake python package.
+  custom_version: true
+  # The release line is whichever runner images carry the wheel — the
+  # bundled vLLM CUDA/CANN and SGLang CUDA builds compile
+  # mooncake-transfer-engine in, and the wheel carries both binaries the
+  # components launch (mooncake_master, mooncake_store_service).
+  runner_dependency: mooncake-transfer-engine
+  # Held to what has been run: the wheel ships in the ROCm builds too,
+  # but the store's transfer path there is unvalidated.
+  runner_frameworks: [cuda, cann]
+  components:
+    # The coordinator: cluster membership, object placement, eviction. A
+    # single replica is the one address stores and engines share; it
+    # holds no cache data itself, so its restart costs the pool nothing —
+    # stores re-register when it is back.
+    master:
+      attach_endpoint: true
+      gpu_access: false
+      ports: [port]
+      resource_profile:
+        ram_gib: "1"
+        cpu: 1
+      run_command: "mooncake_master --port {{port}}"
+      health_check:
+        scheme: tcp
+    # The capacity: one store per worker contributes DRAM to the pool.
+    # Peer metadata rides the Transfer Engine's P2P handshake, so no
+    # etcd/Redis is needed; the master address is the only wiring, stamped
+    # by the controller once the master is RUNNING.
+    store:
+      topology: per_node
+      depends_on: master
+      gpu_access: false
+      # The only listener worth a platform port is the HTTP frontend
+      # serving the health probe and metrics; data-plane transfers bind
+      # their own sockets.
+      ports: [metrics]
+      metrics_port: metrics
+      resource_profile:
+        ram_gib: "{{ram_size}}"
+        cpu: 2
+      # The SSD tier directory is created on the host ahead of launch;
+      # an unset path renders empty and is skipped.
+      data_dirs:
+        - "{{ssd_offload_path}}"
+      # mooncake_store_service takes its configuration from env
+      # (MooncakeConfig), not flags. MOONCAKE_MASTER is the stamped
+      # dependency address; MOONCAKE_LOCAL_HOSTNAME must be the worker's
+      # routable IP — the P2P handshake publishes it, and the
+      # in-container default (localhost) would be unreachable to every
+      # peer.
+      run_command: "python3 -m mooncake.mooncake_store_service"
+      env:
+        MOONCAKE_MASTER: "{{component.master.address}}"
+        MOONCAKE_TE_META_DATA_SERVER: P2PHANDSHAKE
+        MOONCAKE_LOCAL_HOSTNAME: "{{worker_ip}}"
+        MOONCAKE_GLOBAL_SEGMENT_SIZE: "{{ram_size}}gb"
+        MOONCAKE_LOCAL_BUFFER_SIZE: "{{local_buffer_size}}gb"
+        MOONCAKE_OFFLOAD_ENABLED: "{{enable_ssd_offload}}"
+        MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: "{{ssd_offload_path}}"
+        MOONCAKE_ENABLE_CLIENT_HTTP_SERVER: "true"
+        MOONCAKE_CLIENT_HTTP_PORT: "{{metrics_port}}"
+      health_check:
+        scheme: http
+        path: /health
+        target: metrics
+  fields:
+    - name: ram_size
+      label: { default: RAM Size (GiB), zh-CN: 内存容量（GiB） }
+      description:
+        default: >-
+          DRAM each store contributes to the shared pool on its worker;
+          the pool's total capacity is the sum across workers.
+        zh-CN: >-
+          每个 store 在其 worker 上贡献给共享缓存池的内存容量，缓存池总容量为各
+          worker 之和。
+      type: number
+      required: true
+      default: 32
+      min: 1
+      step: 1
+    - name: local_buffer_size
+      label: { default: Transfer Buffer (GiB), zh-CN: 传输缓冲区（GiB） }
+      description:
+        default: >-
+          Transfer Engine staging buffer each store reserves on top of the
+          DRAM it contributes to the pool.
+        zh-CN: 每个 store 在贡献内存之外为 Transfer Engine 预留的传输缓冲区。
+      type: number
+      default: 1
+      min: 1
+      step: 1
+    - name: enable_ssd_offload
+      label: { default: SSD Offload, zh-CN: SSD 卸载 }
+      description:
+        default: >-
+          Spill evicted KV objects to a local SSD directory instead of
+          dropping them.
+        zh-CN: 将被淘汰的 KV 对象溢出到本地 SSD 目录，而不是直接丢弃。
+      type: boolean
+      default: false
+    - name: ssd_offload_path
+      label: { default: SSD Offload Path, zh-CN: SSD 卸载路径 }
+      description:
+        default: >-
+          Local directory receiving spilled KV objects. Defaults into the
+          platform data dir, so spilled cache survives container
+          recreation.
+        zh-CN: >-
+          接收溢出 KV 对象的本地目录。默认落在平台数据目录下，容器重建后溢出的缓存仍然保留。
+      default: /var/lib/gpustack/cache/mooncake/ssd
+      visible_by: enable_ssd_offload
+      visible_when: true
+      gated_default: ""
+    - name: protocol
+      label: { default: Transport Protocol, zh-CN: 传输协议 }
+      description:
+        default: >-
+          Transfer Engine transport between nodes. TCP works everywhere;
+          RDMA needs RDMA-capable NICs and an image built with RDMA
+          support. Ascend nodes use the NPU's own transport instead, and
+          this choice does not apply there.
+        zh-CN: >-
+          节点间的 Transfer Engine 传输协议。TCP 通用；RDMA 需要支持 RDMA
+          的网卡和带 RDMA 支持的镜像。Ascend 节点使用 NPU 自带的传输方式，此项不适用。
+      default: tcp
+      framework_defaults: { cann: ascend }
+      options:
+        - { value: tcp, label: TCP }
+        - { value: rdma, label: RDMA }
+    - name: rdma_devices
+      label: { default: RDMA Devices, zh-CN: RDMA 网卡 }
+      description:
+        default: >-
+          Comma-separated RDMA NIC whitelist (e.g. "mlx5_0,mlx5_1"). Empty
+          lets the Transfer Engine discover every capable NIC.
+        zh-CN: >-
+          逗号分隔的 RDMA 网卡白名单（如 "mlx5_0,mlx5_1"）。留空则由 Transfer
+          Engine 自动发现所有可用网卡。
+      placeholder: "mlx5_0,mlx5_1"
+      visible_by: protocol
+      visible_when: rdma
+      gated_default: ""
+    - name: engine_buffer_size
+      label: { default: Engine Transfer Buffer (GiB), zh-CN: 引擎传输缓冲区（GiB） }
+      description:
+        default: >-
+          Transfer Engine buffer reserved inside each attaching engine's
+          process, staging blocks on their way to and from the pool.
+        zh-CN: >-
+          每个挂载引擎进程内为 Transfer Engine 预留的缓冲区，用于数据块进出缓存池的中转。
+      type: number
+      default: 2
+      min: 1
+      step: 1
+  # The store's client HTTP server exposes Prometheus series; object-level
+  # pool stats (keys, bytes stored) live only in the master's admin log,
+  # so the declaration covers what is actually scrapeable: the pool's
+  # resident memory footprint and the store's RPC traffic.
+  default_metrics:
+    path: /metrics
+    mappings:
+      l1_usage_bytes:
+        gauge: mooncake_process_rss_bytes
+      lookup_tokens_per_second:
+        rate: mooncake_client_rpc_count
+  # Completion hints for the attach component's (master's) parameters
+  # editor. --port is platform-rendered, so it is not offered.
+  common_parameters:
+    - --cluster_id
+    - --rpc_address
+    - --ha_backend_connstring
+    - --enable_http_metadata_server
+    - --http_metadata_server_port
+    - --http_metadata_server_host
   inference_backend_integrations:
-    - { backend: vLLM, frameworks: [cuda] }
-    - { backend: vLLM, frameworks: [cann] }
-  unavailable_reason:
-    default: Available in GPUStack Enterprise
-    zh-CN: GPUStack 企业版可用
+    # MooncakeStoreConnector (vLLM V1) reads one JSON config file whose
+    # path MOONCAKE_CONFIG_PATH points at; the master address inside is
+    # the platform-rendered attach address, and local_hostname is the
+    # engine worker's routable IP. PYTHONHASHSEED pins the block hasher:
+    # without it every engine process hashes chunks differently and
+    # cross-instance prefix hits silently never happen.
+    - backend: vLLM
+      frameworks: [cuda]
+      # Bundled 0.29.0 runners carry the rejected-load Store fix that
+      # upstream 0.30.0 ships — the same baseline the PD recipes state.
+      versions: ">=0.29.0"
+      injection:
+        env:
+          PYTHONHASHSEED: "0"
+          MOONCAKE_CONFIG_PATH: /tmp/gpustack-mooncake.json
+        kv_transfer_config:
+          kv_connector: MooncakeStoreConnector
+          kv_role: kv_both
+        files:
+          /tmp/gpustack-mooncake.json: |
+            {
+              "local_hostname": "{{local_hostname}}",
+              "metadata_server": "P2PHANDSHAKE",
+              "master_server_address": "{{master_server_address}}",
+              "mode": "standalone-store",
+              "global_segment_size": "0",
+              "local_buffer_size": "{{engine_buffer_size|gib_to_bytes}}",
+              "protocol": "{{protocol}}",
+              "device_name": "{{rdma_devices}}"
+            }
+    # Ascend's transport is the NPU's own (protocol "ascend"); Linux
+    # interface names are not passed as a device whitelist.
+    - backend: vLLM
+      frameworks: [cann]
+      versions: ">=0.29.0"
+      injection:
+        env:
+          PYTHONHASHSEED: "0"
+          MOONCAKE_CONFIG_PATH: /tmp/gpustack-mooncake.json
+        kv_transfer_config:
+          kv_connector: MooncakeStoreConnector
+          kv_role: kv_both
+        files:
+          /tmp/gpustack-mooncake.json: |
+            {
+              "local_hostname": "{{local_hostname}}",
+              "metadata_server": "P2PHANDSHAKE",
+              "master_server_address": "{{master_server_address}}",
+              "mode": "standalone-store",
+              "global_segment_size": "0",
+              "local_buffer_size": "{{engine_buffer_size|gib_to_bytes}}",
+              "protocol": "ascend",
+              "device_name": ""
+            }
 # PLACEHOLDER. Change as needed.
 - name: XSKY MeshFusion
   display_name: XSKY MeshFusion
